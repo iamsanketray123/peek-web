@@ -1,12 +1,13 @@
 "use client";
 
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { Search, Loader2, ExternalLink, X, Star, Trash2, Bookmark, CheckCircle2, TrendingUp } from "lucide-react";
 import type { KeywordAnalysis, RankedApp } from "@/lib/aso/analyze";
 import { MetricBar } from "@/components/MetricBar";
 import { compact, dlRange, COUNTRIES } from "@/lib/format";
+import { useStorefront } from "@/components/StorefrontProvider";
 import {
   saveKeyword,
   removeSavedKeyword,
@@ -31,8 +32,18 @@ export default function KeywordExplorer({
   isAuthed: boolean;
   initialSaved: SavedKeywordDTO[];
 }) {
+  const { storefront, subscribe } = useStorefront();
   const [keyword, setKeyword] = useState("");
-  const [country, setCountry] = useState("us");
+  const [countryOverride, setCountryOverride] = useState<{
+    forStorefront: string;
+    value: string;
+  } | null>(null);
+  const country =
+    countryOverride?.forStorefront === storefront ? countryOverride.value : storefront;
+  const setCountry = useCallback(
+    (val: string) => setCountryOverride({ forStorefront: storefront, value: val }),
+    [storefront],
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<KeywordAnalysis | null>(null);
@@ -48,7 +59,7 @@ export default function KeywordExplorer({
     setTimeout(() => setToast(null), 2500);
   }
 
-  async function analyze(term: string, ctry: string) {
+  const analyze = useCallback(async (term: string, ctry: string) => {
     const q = term.trim();
     if (!q) return;
 
@@ -73,24 +84,25 @@ export default function KeywordExplorer({
 
       // Auto-save if authed and not already in the list
       if (isAuthed) {
-        const alreadySaved = saved.find(
-          (s) => s.term === analysis.keyword.toLowerCase() && s.country === analysis.country
-        );
-        if (!alreadySaved) {
-          try {
-            const rec = await saveKeyword({
-              term: analysis.keyword,
-              country: analysis.country,
-              popularity: analysis.popularity,
-              difficulty: analysis.difficulty,
-              opportunity: analysis.opportunity,
-              classification: analysis.targeting.label,
-            });
-            setSaved((prev) => [rec, ...prev.filter((s) => s.id !== rec.id)]);
-          } catch {
-            // silently ignore — search result is still shown
-          }
-        }
+        setSaved((prev) => {
+          const alreadySaved = prev.find(
+            (s) => s.term === analysis.keyword.toLowerCase() && s.country === analysis.country
+          );
+          if (alreadySaved) return prev;
+          saveKeyword({
+            term: analysis.keyword,
+            country: analysis.country,
+            popularity: analysis.popularity,
+            difficulty: analysis.difficulty,
+            opportunity: analysis.opportunity,
+            classification: analysis.targeting.label,
+          })
+            .then((rec) => {
+              setSaved((curr) => [rec, ...curr.filter((s) => s.id !== rec.id)]);
+            })
+            .catch(() => {});
+          return prev;
+        });
       }
     } catch (err) {
       if ((err as Error).name === "AbortError") return; // silently cancelled — do not update state
@@ -100,7 +112,15 @@ export default function KeywordExplorer({
       // Only clear loading if this controller is still the active one
       if (abortRef.current === controller) setLoading(false);
     }
-  }
+  }, [isAuthed]);
+
+  useEffect(() => {
+    return subscribe((nextStorefront) => {
+      if (result && result.country !== nextStorefront) {
+        void analyze(result.keyword, nextStorefront);
+      }
+    });
+  }, [subscribe, result, analyze]);
 
   async function onSearch(e?: React.FormEvent) {
     e?.preventDefault();

@@ -74,7 +74,7 @@ function normalizeTerm(s: string): string {
  * Fetch ordered autocomplete suggestions for a typed prefix.
  * Returns lowercased terms in Apple's popularity rank order, or [] on any error.
  */
-export async function fetchHints(prefix: string, country = "us"): Promise<string[]> {
+export async function fetchHints(prefix: string, country = "us", fresh = false): Promise<string[]> {
   const storefront = STOREFRONTS[country.toLowerCase()] ?? STOREFRONTS.us;
   const url =
     "https://search.itunes.apple.com/WebObjects/MZSearchHints.woa/wa/hints?" +
@@ -87,7 +87,7 @@ export async function fetchHints(prefix: string, country = "us"): Promise<string
         "User-Agent": "PeekWeb/0.1 (+aso research)",
         "X-Apple-Store-Front": `${storefront},29`,
       },
-      next: { revalidate: CACHE_SECONDS },
+      ...(fresh ? { cache: "no-store" as const } : { next: { revalidate: CACHE_SECONDS } }),
     });
     if (!res.ok) return [];
     body = await res.text();
@@ -117,7 +117,7 @@ const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
  * Bounded to ≤4 hint requests per keyword (early-stops as soon as the term
  * surfaces); each request is cached for 30 min.
  */
-export async function suggestPopularity(keyword: string, country = "us"): Promise<number | null> {
+export async function suggestPopularity(keyword: string, country = "us", fresh = false): Promise<number | null> {
   const kw = normalizeTerm(keyword);
   const L = kw.length;
   if (L < 2) return null;
@@ -131,7 +131,7 @@ export async function suggestPopularity(keyword: string, country = "us"): Promis
 
   let stemFoundAtFull = false;
   for (const plen of candidates) {
-    const rawHints = await fetchHints(kw.slice(0, plen), country);
+    const rawHints = await fetchHints(kw.slice(0, plen), country, fresh);
     if (rawHints.length === 0) continue;
     // Normalize hints (apostrophe-insensitive) before matching.
     const hints = rawHints.map(normalizeTerm);

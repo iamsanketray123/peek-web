@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, useEffect, useCallback } from "react";
 import Image from "next/image";
 import {
   Star,
@@ -15,6 +15,7 @@ import {
   ChevronDown,
 } from "lucide-react";
 import { COUNTRIES, compact } from "@/lib/format";
+import { useStorefront } from "@/components/StorefrontProvider";
 import type { Review, ReviewedApp, ReviewSummary } from "@/lib/aso/reviews";
 import type { AdLibraryLink } from "@/lib/aso/ads";
 import type { TrackedAppDTO } from "@/app/actions/apps";
@@ -41,8 +42,18 @@ export default function ReviewsExplorer({
 }: {
   initialTrackedApps?: TrackedAppDTO[];
 }) {
+  const { storefront, subscribe } = useStorefront();
   const [input, setInput] = useState("");
-  const [country, setCountry] = useState("us");
+  const [countryOverride, setCountryOverride] = useState<{
+    forStorefront: string;
+    value: string;
+  } | null>(null);
+  const country =
+    countryOverride?.forStorefront === storefront ? countryOverride.value : storefront;
+  const setCountry = useCallback(
+    (val: string) => setCountryOverride({ forStorefront: storefront, value: val }),
+    [storefront],
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ReviewsResult | null>(null);
@@ -50,18 +61,7 @@ export default function ReviewsExplorer({
   const [ratingFilter, setRatingFilter] = useState<RatingFilter>("all");
   const abortRef = useRef<AbortController | null>(null);
 
-  async function loadApp(appleId: string, appCountry: string) {
-    setInput(appleId);
-    setCountry(appCountry);
-    await loadQuery(appleId, appCountry);
-  }
-
-  async function load(e?: React.FormEvent) {
-    e?.preventDefault();
-    await loadQuery(input.trim(), country);
-  }
-
-  async function loadQuery(q: string, c: string) {
+  const loadQuery = useCallback(async (q: string, c: string) => {
     if (!q) return;
 
     // Cancel any in-flight request so the user never waits on a stale result.
@@ -90,6 +90,25 @@ export default function ReviewsExplorer({
     } finally {
       if (abortRef.current === controller) setLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    return subscribe((nextStorefront) => {
+      if (result && result.app.country !== nextStorefront) {
+        void loadQuery(result.app.appleId, nextStorefront);
+      }
+    });
+  }, [subscribe, result, loadQuery]);
+
+  async function loadApp(appleId: string, appCountry: string) {
+    setInput(appleId);
+    setCountry(appCountry);
+    await loadQuery(appleId, appCountry);
+  }
+
+  async function load(e?: React.FormEvent) {
+    e?.preventDefault();
+    await loadQuery(input.trim(), country);
   }
 
   const visible = useMemo(() => {
@@ -167,7 +186,7 @@ export default function ReviewsExplorer({
             {initialTrackedApps.map((app) => (
               <button
                 key={app.id}
-                onClick={() => loadApp(app.appleId, app.country)}
+                onClick={() => loadApp(app.appleId, storefront)}
                 className="flex items-center gap-2 rounded-xl border border-line bg-surface-2/50 px-3 py-2 text-left transition-all duration-150 hover:border-lime/40 hover:bg-surface-2 active:scale-[0.98] cursor-pointer"
               >
                 {app.iconUrl ? (
@@ -186,7 +205,7 @@ export default function ReviewsExplorer({
                 )}
                 <div className="min-w-0">
                   <p className="max-w-[140px] truncate text-xs font-medium text-white">{app.name}</p>
-                  <p className="text-[10px] text-faint uppercase font-mono">{app.country}</p>
+                  <p className="text-[10px] text-faint uppercase font-mono">{storefront}</p>
                 </div>
               </button>
             ))}

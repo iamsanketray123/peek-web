@@ -27,12 +27,16 @@ import {
   addCompetitorApp,
   removeCompetitorApp,
   fetchGlobalRatings,
+  fetchAppStorefrontKeywords,
   type TrackedAppDTO,
   type AppKeywordDTO,
   type GlobalRatingsResult,
+  type AppStorefrontKeywordsResult,
 } from "@/app/actions/apps";
 import { MetricBar } from "@/components/MetricBar";
 import { compact } from "@/lib/format";
+import { getCountryInfo } from "@/lib/storefront";
+import { useStorefront } from "@/components/StorefrontProvider";
 import RankChart from "@/components/RankChart";
 import AppKeywordTrendPanel from "@/components/AppKeywordTrendPanel";
 
@@ -46,6 +50,7 @@ export default function AppDetail({
   initialKeywords: AppKeywordDTO[];
 }) {
   const router = useRouter();
+  const { storefront } = useStorefront();
   const [currentApp, setCurrentApp] = useState<TrackedAppDTO>(app);
   const [keywords, setKeywords] = useState<AppKeywordDTO[]>(initialKeywords);
   const [tab, setTab] = useState<Tab>("keywords");
@@ -55,6 +60,19 @@ export default function AppDetail({
   const [adding, startAdd] = useTransition();
   const [refreshing, startRefresh] = useTransition();
   const [removingId, setRemovingId] = useState<string | null>(null);
+
+  // Live non-home storefront state & per-session cache
+  const isCrossStorefront = storefront !== currentApp.country;
+  const cacheKey = `${currentApp.id}:${storefront}`;
+  const [storefrontViews, setStorefrontViews] = useState<
+    Record<string, AppStorefrontKeywordsResult>
+  >({});
+  const [storefrontErrors, setStorefrontErrors] = useState<Record<string, string>>({});
+
+  const storefrontView = isCrossStorefront ? (storefrontViews[cacheKey] ?? null) : null;
+  const storefrontFetchError = isCrossStorefront ? (storefrontErrors[cacheKey] ?? null) : null;
+  const loadingStorefront =
+    isCrossStorefront && storefrontView === null && storefrontFetchError === null;
 
   // Drag and drop keyword repositioning state
   const [customOrder, setCustomOrder] = useState<string[]>([]);
@@ -73,6 +91,32 @@ export default function AppDetail({
   const [globalRatings, setGlobalRatings] = useState<GlobalRatingsResult | null>(null);
   const [loadingGlobalRatings, setLoadingGlobalRatings] = useState(false);
   const [showGlobalDropdown, setShowGlobalDropdown] = useState(false);
+
+  // Fetch cross-storefront keyword performance when global storefront !== app.country
+  useEffect(() => {
+    if (!isCrossStorefront || storefrontView !== null || storefrontFetchError !== null) {
+      return;
+    }
+
+    let cancelled = false;
+    fetchAppStorefrontKeywords(currentApp.id, storefront)
+      .then((res) => {
+        if (cancelled) return;
+        setStorefrontViews((prev) => ({ ...prev, [cacheKey]: res }));
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setStorefrontErrors((prev) => ({
+            ...prev,
+            [cacheKey]: (err as Error).message,
+          }));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentApp.id, storefront, cacheKey, isCrossStorefront, storefrontView, storefrontFetchError]);
 
   useEffect(() => {
     if (!currentApp.appleId) return;
@@ -152,7 +196,12 @@ export default function AppDetail({
     }
   }, [currentApp.id]);
 
-  const sortedKeywords = [...keywords].sort((a, b) => {
+  const activeKeywords =
+    isCrossStorefront && storefrontView?.country === storefront
+      ? storefrontView.keywords
+      : keywords;
+
+  const sortedKeywords = [...activeKeywords].sort((a, b) => {
     const idxA = customOrder.indexOf(a.id);
     const idxB = customOrder.indexOf(b.id);
     if (idxA !== -1 && idxB !== -1) {
@@ -201,8 +250,25 @@ export default function AppDetail({
     if (!t) return;
     startAdd(async () => {
       try {
-        const kw = await addAppKeyword(currentApp.id, t);
-        setKeywords((prev) => [...prev.filter((k) => k.id !== kw.id), kw]);
+        const kw = await addAppKeyword(currentApp.id, t, storefront);
+        if (isCrossStorefront) {
+          setStorefrontViews((prev) => {
+            const curr = prev[cacheKey];
+            if (!curr) return prev;
+            return {
+              ...prev,
+              [cacheKey]: {
+                ...curr,
+                keywords: [...curr.keywords.filter((k) => k.id !== kw.id), kw],
+              },
+            };
+          });
+          // Keep home keyword list & sidebar count synced cleanly
+          const freshHome = await getTrackedApp(currentApp.id);
+          if (freshHome) setKeywords(freshHome.keywords);
+        } else {
+          setKeywords((prev) => [...prev.filter((k) => k.id !== kw.id), kw]);
+        }
         setTerm("");
       } catch (err) {
         setError((err as Error).message);
@@ -214,7 +280,15 @@ export default function AppDetail({
     setRemovingId(id);
     // Optimistic: remove from UI immediately
     const prev = keywords;
+    const prevViews = storefrontViews;
     setKeywords((kws) => kws.filter((k) => k.id !== id));
+    setStorefrontViews((views) => {
+      const next: Record<string, AppStorefrontKeywordsResult> = {};
+      for (const [k, v] of Object.entries(views)) {
+        next[k] = { ...v, keywords: v.keywords.filter((kw) => kw.id !== id) };
+      }
+      return next;
+    });
     setCustomOrder((prevOrder) => {
       const next = prevOrder.filter((item) => item !== id);
       try {
@@ -228,6 +302,7 @@ export default function AppDetail({
       } catch (err) {
         // Rollback on failure
         setKeywords(prev);
+        setStorefrontViews(prevViews);
         setError((err as Error).message);
       } finally {
         setRemovingId(null);
@@ -239,6 +314,16 @@ export default function AppDetail({
     setError(null);
     startRefresh(async () => {
       try {
+        if (isCrossStorefront) {
+          const res = await fetchAppStorefrontKeywords(currentApp.id, storefront, true);
+          setStorefrontErrors((prev) => {
+            const next = { ...prev };
+            delete next[cacheKey];
+            return next;
+          });
+          setStorefrontViews((prev) => ({ ...prev, [cacheKey]: res }));
+          return;
+        }
         await refreshAppRanks(currentApp.id);
         const fresh = await getTrackedApp(currentApp.id);
         if (fresh) {
@@ -276,11 +361,17 @@ export default function AppDetail({
         }));
         setIsAddingCompetitor(false);
         setCompetitorQuery("");
-        
+
         // Refetch keywords to populate competitor positions immediately
         const fresh = await getTrackedApp(currentApp.id);
         if (fresh) {
           setKeywords(fresh.keywords);
+        }
+        if (isCrossStorefront) {
+          const res = await fetchAppStorefrontKeywords(currentApp.id, storefront);
+          setStorefrontViews({ [cacheKey]: res });
+        } else {
+          setStorefrontViews({});
         }
       } catch (err) {
         setError((err as Error).message);
@@ -299,20 +390,20 @@ export default function AppDetail({
     startAddComp(async () => {
       try {
         await removeCompetitorApp(compId);
+        const comp = prevCompetitors.find((c) => c.id === compId);
         // Clean up competitor positions from keywords locally
-        setKeywords((kws) =>
-          kws.map((k) => {
+        const stripComp = (list: AppKeywordDTO[]) =>
+          list.map((k) => {
             const nextPositions = { ...k.competitorPositions };
-            const comp = prevCompetitors.find((c) => c.id === compId);
-            if (comp) {
-              delete nextPositions[comp.appleId];
-            }
-            return {
-              ...k,
-              competitorPositions: nextPositions,
-            };
-          })
-        );
+            if (comp) delete nextPositions[comp.appleId];
+            return { ...k, competitorPositions: nextPositions };
+          });
+        setKeywords(stripComp);
+        setStorefrontViews((prev) => {
+          const curr = prev[cacheKey];
+          if (!curr) return {};
+          return { [cacheKey]: { ...curr, keywords: stripComp(curr.keywords) } };
+        });
       } catch (err) {
         setCurrentApp((prev) => ({
           ...prev,
@@ -323,7 +414,25 @@ export default function AppDetail({
     });
   }
 
-  const storeUrl = `https://apps.apple.com/${currentApp.country}/app/id${currentApp.appleId}`;
+  const activeMeta =
+    isCrossStorefront && storefrontView?.country === storefront
+      ? storefrontView.appMeta
+      : null;
+  const globalMatch = globalRatings?.breakdown.find(
+    (b) => b.country.toLowerCase() === storefront
+  );
+  const displayRatingCount = activeMeta
+    ? activeMeta.ratingCount
+    : isCrossStorefront
+      ? (globalMatch?.ratingCount ?? 0)
+      : currentApp.ratingCount;
+  const displayAvgRating = activeMeta
+    ? activeMeta.avgRating
+    : isCrossStorefront
+      ? (globalMatch?.avgRating ?? 0)
+      : currentApp.avgRating;
+  const activeCountryInfo = getCountryInfo(storefront);
+  const storeUrl = `https://apps.apple.com/${storefront}/app/id${currentApp.appleId}`;
   const isBackgroundProcessing = currentApp.seedStatus === "pending" || currentApp.seedStatus === "seeding";
 
   return (
@@ -350,8 +459,10 @@ export default function AppDetail({
           <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-faint">
             <span className="flex items-center gap-1">
               <Star size={12} className="fill-amber-400 text-amber-400" />
-              <span className="text-white font-semibold">{currentApp.avgRating ? currentApp.avgRating.toFixed(1) : "—"}</span> ({compact(currentApp.ratingCount)})
-              <span className="uppercase text-[9px] font-mono text-faint ml-0.5">{currentApp.country} store</span>
+              <span className="text-white font-semibold">{displayAvgRating ? displayAvgRating.toFixed(1) : "—"}</span> ({compact(displayRatingCount)})
+              <span className={`uppercase text-[9px] font-mono ml-0.5 ${isCrossStorefront ? "text-lime font-semibold" : "text-faint"}`}>
+                {activeCountryInfo.flag} {storefront} store
+              </span>
             </span>
 
             {/* Premium Global Ratings Aggregator Dropdown */}
@@ -616,9 +727,37 @@ export default function AppDetail({
             ))}
           </div>
 
-          {error && (
+          {(error || storefrontFetchError) && (
             <div className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300 animate-slide-up">
-              {error}
+              {error ?? storefrontFetchError}
+            </div>
+          )}
+
+          {isCrossStorefront && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-lime/20 bg-lime/5 px-4 py-2.5 text-xs text-muted">
+              <div className="flex items-center gap-2">
+                <span>{activeCountryInfo.flag}</span>
+                <span>
+                  Viewing live keyword performance in{" "}
+                  <span className="font-semibold text-white">{activeCountryInfo.name}</span>{" "}
+                  (<span className="font-mono uppercase text-lime">{storefront}</span>)
+                  {activeMeta && !activeMeta.available && (
+                    <span className="ml-2 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 border border-amber-500/25">
+                      Not listed in {storefront.toUpperCase()}
+                    </span>
+                  )}
+                </span>
+              </div>
+              {loadingStorefront ? (
+                <span className="flex items-center gap-1.5 text-[11px] font-medium text-lime">
+                  <Loader2 size={12} className="animate-spin" />
+                  Checking {storefront.toUpperCase()} ranks…
+                </span>
+              ) : (
+                <span className="text-[11px] text-faint">
+                  Tracked home: <span className="font-mono uppercase text-white">{currentApp.country}</span>
+                </span>
+              )}
             </div>
           )}
 
@@ -642,7 +781,17 @@ export default function AppDetail({
                 </button>
               </form>
 
-              {keywords.length === 0 ? (
+              {loadingStorefront && isCrossStorefront ? (
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-line bg-surface/20 px-6 py-16 text-center">
+                  <Loader2 size={28} className="animate-spin text-lime" />
+                  <p className="mt-3 text-sm font-medium text-white">
+                    Checking {sortedKeywords.length} keyword{sortedKeywords.length === 1 ? "" : "s"} in {activeCountryInfo.flag} {activeCountryInfo.name}…
+                  </p>
+                  <p className="mt-1 text-xs text-muted">
+                    Fetching localized App Store search positions, search volume, and difficulty.
+                  </p>
+                </div>
+              ) : sortedKeywords.length === 0 ? (
                 <div className="rounded-2xl border border-dashed border-line bg-surface/40 px-6 py-14 text-center">
                   <p className="text-sm font-medium text-white">No keywords tracked yet</p>
                   <p className="mt-1 text-sm text-muted">
@@ -766,17 +915,26 @@ export default function AppDetail({
                             </div>
                           </td>
                           <td className="px-5 py-4">
-                            <button
-                              type="button"
-                              onClick={() => setExpandedTrendId(prev => prev === k.id ? null : k.id)}
-                              className={[
-                                "focus:outline-none hover:opacity-85 transition-all cursor-pointer block active:scale-95 p-1 rounded hover:bg-surface-3/50",
-                                expandedTrendId === k.id ? "bg-lime/10 ring-1 ring-lime/20" : ""
-                              ].join(" ")}
-                              title="Click to view detailed trend history"
-                            >
-                              <RankChart history={k.history} width={72} height={26} />
-                            </button>
+                            {isCrossStorefront ? (
+                              <span
+                                className="text-xs text-faint"
+                                title={`Daily rank snapshots are recorded in ${currentApp.country.toUpperCase()} (home storefront)`}
+                              >
+                                Live ({storefront.toUpperCase()})
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedTrendId(prev => prev === k.id ? null : k.id)}
+                                className={[
+                                  "focus:outline-none hover:opacity-85 transition-all cursor-pointer block active:scale-95 p-1 rounded hover:bg-surface-3/50",
+                                  expandedTrendId === k.id ? "bg-lime/10 ring-1 ring-lime/20" : ""
+                                ].join(" ")}
+                                title="Click to view detailed trend history"
+                              >
+                                <RankChart history={k.history} width={72} height={26} />
+                              </button>
+                            )}
                           </td>
                           <td className="px-5 py-4 text-right">
                             <button
@@ -822,9 +980,13 @@ export default function AppDetail({
               </p>
             </>
           ) : tab === "history" ? (
-            <HistoryTab keywords={sortedKeywords} />
+            <HistoryTab
+              keywords={keywords}
+              homeCountry={currentApp.country}
+              activeCountry={storefront}
+            />
           ) : (
-            <MetadataOptimizer appId={currentApp.id} />
+            <MetadataOptimizer key={`${currentApp.id}:${storefront}`} appId={currentApp.id} country={storefront} />
           )}
         </>
       )}
@@ -899,7 +1061,15 @@ function CompetitorPositionCell({
   );
 }
 
-function HistoryTab({ keywords }: { keywords: AppKeywordDTO[] }) {
+function HistoryTab({
+  keywords,
+  homeCountry,
+  activeCountry,
+}: {
+  keywords: AppKeywordDTO[];
+  homeCountry: string;
+  activeCountry: string;
+}) {
   const withHistory = keywords.filter((k) => k.history.length > 0);
   if (withHistory.length === 0) {
     return (
@@ -912,19 +1082,26 @@ function HistoryTab({ keywords }: { keywords: AppKeywordDTO[] }) {
     );
   }
   return (
-    <div className="grid gap-3 sm:grid-cols-2">
-      {withHistory.map((k) => (
-        <div key={k.id} className="rounded-2xl border border-line bg-surface p-4 transition-all duration-200 hover:border-lime/30 hover:shadow-[0_4px_20px_rgba(198,244,50,0.02)]">
-          <div className="mb-3 flex items-center justify-between">
-            <p className="text-sm font-medium text-white">{k.term}</p>
-            <PositionCell position={k.position} delta={k.delta} />
-          </div>
-          <RankChart history={k.history} width={520} height={120} showAxis />
-          <p className="mt-2 text-xs text-faint">
-            {k.history.length} check{k.history.length === 1 ? "" : "s"} recorded
-          </p>
+    <div className="space-y-4">
+      {activeCountry !== homeCountry && (
+        <div className="rounded-xl border border-line bg-surface/60 px-4 py-2.5 text-xs text-muted">
+          Daily position history snapshots are recorded for this app&apos;s home storefront (<span className="font-mono uppercase text-white">{homeCountry}</span>). Switch back to the Keywords tab to inspect live <span className="font-mono uppercase text-lime">{activeCountry}</span> ranks.
         </div>
-      ))}
+      )}
+      <div className="grid gap-3 sm:grid-cols-2">
+        {withHistory.map((k) => (
+          <div key={k.id} className="rounded-2xl border border-line bg-surface p-4 transition-all duration-200 hover:border-lime/30 hover:shadow-[0_4px_20px_rgba(198,244,50,0.02)]">
+            <div className="mb-3 flex items-center justify-between">
+              <p className="text-sm font-medium text-white">{k.term}</p>
+              <PositionCell position={k.position} delta={k.delta} />
+            </div>
+            <RankChart history={k.history} width={520} height={120} showAxis />
+            <p className="mt-2 text-xs text-faint">
+              {k.history.length} check{k.history.length === 1 ? "" : "s"} recorded
+            </p>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

@@ -1,11 +1,19 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useState, useEffect, useTransition } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { Smartphone, Plus, Loader2, Trash2, Star, ChevronRight, Clock } from "lucide-react";
-import { addTrackedApp, removeTrackedApp, type TrackedAppDTO } from "@/app/actions/apps";
+import {
+  addTrackedApp,
+  removeTrackedApp,
+  fetchStorefrontAppSummaries,
+  type TrackedAppDTO,
+  type StorefrontAppSummary,
+} from "@/app/actions/apps";
 import { compact, COUNTRIES } from "@/lib/format";
+import { getCountryInfo } from "@/lib/storefront";
+import { useStorefront } from "@/components/StorefrontProvider";
 
 function fmtAgo(iso: string | null): string | null {
   if (!iso) return null;
@@ -20,12 +28,54 @@ function fmtAgo(iso: string | null): string | null {
 }
 
 export default function AppsManager({ initialApps }: { initialApps: TrackedAppDTO[] }) {
-  const [apps, setApps] = useState<TrackedAppDTO[]>(initialApps);
+  const { storefront } = useStorefront();
+  const [addedOrRemovedApps, setAddedOrRemovedApps] = useState<TrackedAppDTO[] | null>(null);
+  const apps = addedOrRemovedApps ?? initialApps;
   const [query, setQuery] = useState("");
-  const [country, setCountry] = useState("us");
+  const [countryOverride, setCountryOverride] = useState<{
+    forStorefront: string;
+    value: string;
+  } | null>(null);
+  const country =
+    countryOverride?.forStorefront === storefront ? countryOverride.value : storefront;
+  const setCountry = (val: string) =>
+    setCountryOverride({ forStorefront: storefront, value: val });
+
+  const [summariesByStore, setSummariesByStore] = useState<{
+    country: string;
+    data: Record<string, StorefrontAppSummary>;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
   const [removingId, setRemovingId] = useState<string | null>(null);
+
+  const setApps = (updater: (prev: TrackedAppDTO[]) => TrackedAppDTO[]) => {
+    setAddedOrRemovedApps((prev) => updater(prev ?? initialApps));
+  };
+
+  const needsSummaryLookup = apps.some((a) => a.country !== storefront);
+  const loadingSummaries =
+    needsSummaryLookup && summariesByStore?.country !== storefront;
+
+  useEffect(() => {
+    if (!needsSummaryLookup) return;
+    let cancelled = false;
+    fetchStorefrontAppSummaries(storefront)
+      .then((data) => {
+        if (!cancelled) {
+          setSummariesByStore({ country: storefront, data });
+        }
+      })
+      .catch((err) => {
+        console.error("Failed to fetch storefront app summaries:", err);
+        if (!cancelled) {
+          setSummariesByStore({ country: storefront, data: {} });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [storefront, needsSummaryLookup]);
 
   function handleAdd(e: React.FormEvent) {
     e.preventDefault();
@@ -106,6 +156,15 @@ export default function AppsManager({ initialApps }: { initialApps: TrackedAppDT
         </div>
       )}
 
+      {apps.some((a) => a.country !== storefront) && (
+        <div className="mb-4 flex items-center justify-between rounded-xl border border-lime/20 bg-lime/5 px-4 py-2.5 text-xs text-muted">
+          <span>
+            Global storefront filter active: <span className="font-medium text-white">{getCountryInfo(storefront).flag} {getCountryInfo(storefront).name}</span> (<span className="font-mono uppercase text-lime">{storefront}</span>). All apps reflect this storefront.
+          </span>
+          {loadingSummaries && <Loader2 size={14} className="animate-spin text-lime shrink-0" />}
+        </div>
+      )}
+
       {/* App list */}
       {apps.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-line bg-surface/40 px-6 py-16 text-center text-muted">
@@ -117,70 +176,92 @@ export default function AppsManager({ initialApps }: { initialApps: TrackedAppDT
         </div>
       ) : (
         <ul className="space-y-2">
-          {apps.map((app) => (
-            <li
-              key={app.id}
-              className="group flex items-center gap-3 rounded-2xl border border-line bg-surface px-4 py-3 transition-all duration-200 hover:border-lime/35 hover:shadow-[0_4px_20px_rgba(198,244,50,0.03)] hover:bg-surface-2/30"
-            >
-              <Link href={`/apps/${app.id}`} className="flex min-w-0 flex-1 items-center gap-3 active:scale-[0.99] transition-transform duration-100">
-                {app.iconUrl ? (
-                  <Image
-                    src={app.iconUrl}
-                    alt=""
-                    width={48}
-                    height={48}
-                    unoptimized
-                    className="h-12 w-12 shrink-0 rounded-xl border border-line/50"
-                  />
-                ) : (
-                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-surface-3 border border-line/50">
-                    <Smartphone size={20} className="text-faint" />
-                  </div>
-                )}
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-medium text-white group-hover:text-lime transition-colors">{app.name}</p>
-                  <p className="truncate text-xs text-muted">{app.developer}</p>
-                  <div className="mt-1 flex items-center gap-3 text-xs text-faint">
-                    <span className="flex items-center gap-1">
-                      <Star size={11} className="fill-amber-400 text-amber-400" />
-                      <span className="text-white font-medium">{app.avgRating ? app.avgRating.toFixed(1) : "—"}</span>
-                      <span className="text-faint/70">({compact(app.ratingCount)})</span>
-                    </span>
-                    <span className="text-muted">
-                      {app.keywordCount} kw{app.keywordCount === 1 ? "" : "s"}
-                    </span>
-                    <span className="uppercase text-faint font-semibold">{app.country}</span>
-                    {(() => {
-                      const ago = fmtAgo(app.lastCheckedAt);
-                      if (!ago) return null;
-                      const isStale = app.lastCheckedAt
-                        ? Date.now() - new Date(app.lastCheckedAt).getTime() > 3 * 86_400_000
-                        : false;
-                      return (
-                        <span className={`flex items-center gap-1 ${isStale ? "text-amber-400" : "text-faint"}`}>
-                          <Clock size={10} />
-                          {ago}
-                        </span>
-                      );
-                    })()}
-                  </div>
-                </div>
-              </Link>
-              <button
-                onClick={() => handleRemove(app.id)}
-                disabled={removingId === app.id}
-                className="rounded-lg p-2 text-faint opacity-0 transition hover:bg-surface-3 hover:text-red-300 group-hover:opacity-100 disabled:opacity-40 cursor-pointer"
-                title="Remove app"
+          {apps.map((app) => {
+            const isCrossStorefront = app.country !== storefront;
+            const summary =
+              isCrossStorefront && summariesByStore?.country === storefront
+                ? summariesByStore.data[app.appleId]
+                : undefined;
+            const displayAvg = summary ? summary.avgRating : app.avgRating;
+            const displayCount = summary ? summary.ratingCount : app.ratingCount;
+            return (
+              <li
+                key={app.id}
+                className="group flex items-center gap-3 rounded-2xl border border-line bg-surface px-4 py-3 transition-all duration-200 hover:border-lime/35 hover:shadow-[0_4px_20px_rgba(198,244,50,0.03)] hover:bg-surface-2/30"
               >
-                {removingId === app.id ? (
-                  <Loader2 size={16} className="animate-spin text-red-400" />
-                ) : (
-                  <Trash2 size={16} />
-                )}
-              </button>
-              <ChevronRight size={18} className="shrink-0 text-faint group-hover:text-lime transition-colors" />
-            </li>
-          ))}
+                <Link href={`/apps/${app.id}`} className="flex min-w-0 flex-1 items-center gap-3 active:scale-[0.99] transition-transform duration-100">
+                  {app.iconUrl ? (
+                    <Image
+                      src={app.iconUrl}
+                      alt=""
+                      width={48}
+                      height={48}
+                      unoptimized
+                      className="h-12 w-12 shrink-0 rounded-xl border border-line/50"
+                    />
+                  ) : (
+                    <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-surface-3 border border-line/50">
+                      <Smartphone size={20} className="text-faint" />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium text-white group-hover:text-lime transition-colors">{app.name}</p>
+                    <p className="truncate text-xs text-muted">{app.developer}</p>
+                    <div className="mt-1 flex items-center gap-3 text-xs text-faint">
+                      <span className="flex items-center gap-1">
+                        <Star size={11} className="fill-amber-400 text-amber-400" />
+                        <span className="text-white font-medium">
+                          {summary && !summary.available ? "N/A" : displayAvg ? displayAvg.toFixed(1) : "—"}
+                        </span>
+                        <span className="text-faint/70">
+                          ({summary && !summary.available ? "unlisted" : compact(displayCount)})
+                        </span>
+                      </span>
+                      <span className="text-muted">
+                        {app.keywordCount} kw{app.keywordCount === 1 ? "" : "s"}
+                      </span>
+                      <span
+                        className={`uppercase font-semibold ${isCrossStorefront ? "text-lime" : "text-faint"}`}
+                        title={
+                          isCrossStorefront
+                            ? `Viewing ${storefront.toUpperCase()} storefront (home: ${app.country.toUpperCase()})`
+                            : `${app.country.toUpperCase()} storefront`
+                        }
+                      >
+                        {storefront}
+                      </span>
+                      {(() => {
+                        const ago = fmtAgo(app.lastCheckedAt);
+                        if (!ago) return null;
+                        const isStale = app.lastCheckedAt
+                          ? Date.now() - new Date(app.lastCheckedAt).getTime() > 3 * 86_400_000
+                          : false;
+                        return (
+                          <span className={`flex items-center gap-1 ${isStale ? "text-amber-400" : "text-faint"}`}>
+                            <Clock size={10} />
+                            {ago}
+                          </span>
+                        );
+                      })()}
+                    </div>
+                  </div>
+                </Link>
+                <button
+                  onClick={() => handleRemove(app.id)}
+                  disabled={removingId === app.id}
+                  className="rounded-lg p-2 text-faint opacity-0 transition hover:bg-surface-3 hover:text-red-300 group-hover:opacity-100 disabled:opacity-40 cursor-pointer"
+                  title="Remove app"
+                >
+                  {removingId === app.id ? (
+                    <Loader2 size={16} className="animate-spin text-red-400" />
+                  ) : (
+                    <Trash2 size={16} />
+                  )}
+                </button>
+                <ChevronRight size={18} className="shrink-0 text-faint group-hover:text-lime transition-colors" />
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

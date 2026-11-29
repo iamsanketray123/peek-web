@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Loader2, Sparkles, Copy, Check, Info } from "lucide-react";
 import { generateOptimizedMetadata, type OptimizedMetadata } from "@/app/actions/apps";
 
-export default function MetadataOptimizer({ appId }: { appId: string }) {
+export default function MetadataOptimizer({ appId, country }: { appId: string; country?: string }) {
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<OptimizedMetadata | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -14,7 +14,7 @@ export default function MetadataOptimizer({ appId }: { appId: string }) {
     try {
       setLoading(true);
       setError(null);
-      const res = await generateOptimizedMetadata(appId);
+      const res = await generateOptimizedMetadata(appId, country);
       setData(res);
     } catch (err) {
       setError((err as Error).message);

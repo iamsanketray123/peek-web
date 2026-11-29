@@ -41,13 +41,14 @@ export async function computeKeywordMetrics(
   term: string,
   country = "us",
   competitorAppleIds?: string[],
+  fresh = false,
 ): Promise<KeywordMetrics & { competitorPositions?: Record<string, number | null> }> {
   // Fetch competitor data + the autocomplete popularity signal in parallel.
   // suggestPopularity already swallows its own errors (returns null), but guard
   // anyway so a hint failure can never break metric computation.
   const [results, suggest]: [Competitor[], number | null] = await Promise.all([
-    searchApps(term, country, RANK_DEPTH),
-    suggestPopularity(term, country).catch(() => null),
+    searchApps(term, country, RANK_DEPTH, fresh),
+    suggestPopularity(term, country, fresh).catch(() => null),
   ]);
 
   const idNum = Number(appleId);

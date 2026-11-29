@@ -88,7 +88,7 @@ async function fetchJson(url: string, revalidate: number = CACHE_SECONDS): Promi
   try {
     res = await fetch(url, {
       headers: { "User-Agent": "PeekWeb/0.1 (+aso research)" },
-      next: { revalidate },
+      ...(revalidate <= 0 ? { cache: "no-store" as const } : { next: { revalidate } }),
     });
   } catch (e) {
     throw new ITunesError(`Network error contacting iTunes: ${(e as Error).message}`);
@@ -112,6 +112,7 @@ export async function searchApps(
   term: string,
   country = "us",
   limit = 50,
+  fresh = false,
 ): Promise<Competitor[]> {
   const url =
     "https://itunes.apple.com/search?" +
@@ -122,7 +123,7 @@ export async function searchApps(
       entity: "software",
       limit: String(limit),
     }).toString();
-  const data = await fetchJson(url);
+  const data = await fetchJson(url, fresh ? 0 : CACHE_SECONDS);
   return data.results.map(normalize).filter((c) => c.trackId > 0);
 }
 

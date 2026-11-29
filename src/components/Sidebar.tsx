@@ -16,6 +16,7 @@ import {
   LogIn,
   type LucideIcon,
 } from "lucide-react";
+import StorefrontSelect from "@/components/StorefrontSelect";
 
 interface NavItem {
   label: string;
@@ -65,6 +66,10 @@ export default function Sidebar({ userEmail }: { userEmail: string | null }) {
           <Search size={18} strokeWidth={2.5} />
         </div>
         <span className="text-lg font-semibold tracking-tight">peek</span>
+      </div>
+
+      <div className="px-3 pb-4">
+        <StorefrontSelect />
       </div>
 
       <nav className="flex-1 space-y-6 px-3 py-2">

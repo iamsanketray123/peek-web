@@ -16,8 +16,17 @@ import {
   Bookmark,
   RefreshCw,
 } from "lucide-react";
-import { addTrackedApp, removeTrackedApp, refreshAppRanks, type TrackedAppDTO } from "@/app/actions/apps";
+import {
+  addTrackedApp,
+  removeTrackedApp,
+  refreshAppRanks,
+  fetchStorefrontAppSummaries,
+  type TrackedAppDTO,
+  type StorefrontAppSummary,
+} from "@/app/actions/apps";
 import { COUNTRIES } from "@/lib/format";
+import { getCountryInfo } from "@/lib/storefront";
+import { useStorefront } from "@/components/StorefrontProvider";
 
 export default function AppsLayoutClient({
   initialApps,
@@ -28,15 +37,52 @@ export default function AppsLayoutClient({
 }) {
   const pathname = usePathname();
   const router = useRouter();
+  const { storefront } = useStorefront();
   const [searchTerm, setSearchTerm] = useState("");
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [country, setCountry] = useState("us");
+  const [countryOverride, setCountryOverride] = useState<{
+    forStorefront: string;
+    value: string;
+  } | null>(null);
+  const country =
+    countryOverride?.forStorefront === storefront ? countryOverride.value : storefront;
+  const setCountry = (val: string) =>
+    setCountryOverride({ forStorefront: storefront, value: val });
+
+  const [summariesByStore, setSummariesByStore] = useState<{
+    country: string;
+    data: Record<string, StorefrontAppSummary>;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [navigatingTo, setNavigatingTo] = useState<string | null>(null);
+
+  const needsSummaryLookup = initialApps.some((a) => a.country !== storefront);
+  const loadingSummaries =
+    needsSummaryLookup && summariesByStore?.country !== storefront;
+
+  useEffect(() => {
+    if (!needsSummaryLookup) return;
+    let cancelled = false;
+    fetchStorefrontAppSummaries(storefront)
+      .then((data) => {
+        if (!cancelled) {
+          setSummariesByStore({ country: storefront, data });
+        }
+      })
+      .catch((err) => {
+        console.error("Failed to fetch storefront app summaries:", err);
+        if (!cancelled) {
+          setSummariesByStore({ country: storefront, data: {} });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [storefront, needsSummaryLookup]);
 
   // Auto-clear navigatingTo when navigation completes (pathname matched)
   const effectiveNavigatingTo =
@@ -153,7 +199,7 @@ export default function AppsLayoutClient({
         </div>
 
         {/* Live Search */}
-        <div className="border-b border-line px-4 py-3">
+        <div className="border-b border-line px-4 py-3 space-y-2">
           <div className="relative flex items-center rounded-xl border border-line bg-surface/50 px-3 py-1.5 text-sm transition-all focus-within:border-lime/60 focus-within:ring-2 focus-within:ring-lime/10">
             <Search size={14} className="text-faint shrink-0" />
             <input
@@ -172,6 +218,17 @@ export default function AppsLayoutClient({
               </button>
             )}
           </div>
+          {initialApps.some((a) => a.country !== storefront) && (
+            <div className="flex items-center justify-between px-0.5 text-[10px] text-muted">
+              <span className="flex items-center gap-1.5 truncate">
+                <span>{getCountryInfo(storefront).flag}</span>
+                <span>
+                  Viewing all apps in <span className="font-mono font-semibold uppercase text-lime">{storefront}</span>
+                </span>
+              </span>
+              {loadingSummaries && <Loader2 size={10} className="animate-spin text-lime shrink-0" />}
+            </div>
+          )}
         </div>
 
         {/* Sidebar List */}
@@ -184,6 +241,12 @@ export default function AppsLayoutClient({
             filteredApps.map((app) => {
               const isActive = pathname === `/apps/${app.id}`;
               const isNavigating = effectiveNavigatingTo === app.id;
+              const isCrossStorefront = app.country !== storefront;
+              const summary =
+                isCrossStorefront && summariesByStore?.country === storefront
+                  ? summariesByStore.data[app.appleId]
+                  : undefined;
+              const displayAvg = summary ? summary.avgRating : app.avgRating;
               return (
                 <Link
                   key={app.id}
@@ -220,13 +283,28 @@ export default function AppsLayoutClient({
                     </p>
                     <p className="truncate text-[10px] text-muted">{app.developer}</p>
                     <div className="mt-1 flex items-center gap-2 text-[10px] text-faint">
-                      <span className="rounded border border-line bg-surface-3/30 px-1 py-0.1 font-mono font-bold uppercase">
-                        {app.country}
+                      <span
+                        className={`rounded border px-1 py-0.1 font-mono font-bold uppercase ${
+                          isCrossStorefront
+                            ? "border-lime/30 bg-lime/10 text-lime"
+                            : "border-line bg-surface-3/30 text-faint"
+                        }`}
+                        title={
+                          isCrossStorefront
+                            ? `Viewing ${storefront.toUpperCase()} storefront (home: ${app.country.toUpperCase()})`
+                            : `${app.country.toUpperCase()} storefront`
+                        }
+                      >
+                        {storefront}
                       </span>
                       <span className="flex items-center gap-0.5">
                         <Star size={10} className="fill-amber-400 text-amber-400" />
                         <span className="font-semibold text-white">
-                          {app.avgRating ? app.avgRating.toFixed(1) : "—"}
+                          {summary && !summary.available
+                            ? "N/A"
+                            : displayAvg
+                              ? displayAvg.toFixed(1)
+                              : "—"}
                         </span>
                       </span>
                       <span>•</span>

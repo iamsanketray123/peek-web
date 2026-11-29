@@ -7,6 +7,7 @@ import { getUser } from "@/lib/supabase/server";
 import { lookupApp, searchApps, extractAppleId } from "@/lib/aso/itunes";
 import { computeKeywordMetrics, findAppRank } from "@/lib/aso/rank";
 import { COUNTRIES } from "@/lib/format";
+import { normalizeStorefront } from "@/lib/storefront";
 
 // ── DTOs ──────────────────────────────────────────────────────────────────
 
@@ -57,6 +58,20 @@ export interface AppKeywordDTO {
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+/** Process items in fixed-size concurrent batches so Apple's API isn't flooded. */
+async function mapInBatches<T, R>(
+  items: T[],
+  batchSize: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    const chunk = items.slice(i, i + batchSize);
+    results.push(...(await Promise.all(chunk.map(fn))));
+  }
+  return results;
+}
 
 async function requireUser() {
   const user = await getUser();
@@ -716,6 +731,7 @@ export async function getTrackedApp(
 export async function addAppKeyword(
   appId: string,
   term: string,
+  targetCountry?: string,
 ): Promise<AppKeywordDTO> {
   const user = await requireUser();
   const cleanTerm = term.trim().toLowerCase();
@@ -729,7 +745,14 @@ export async function addAppKeyword(
   });
   const competitorAppleIds = competitors.map(c => c.appleId);
 
-  const metrics = await computeKeywordMetrics(app.appleId, cleanTerm, app.country, competitorAppleIds);
+  const viewCountry = targetCountry ? normalizeStorefront(targetCountry) : app.country;
+  const homeMetricsPromise = computeKeywordMetrics(app.appleId, cleanTerm, app.country, competitorAppleIds);
+  const viewMetricsPromise =
+    viewCountry !== app.country
+      ? computeKeywordMetrics(app.appleId, cleanTerm, viewCountry, competitorAppleIds)
+      : null;
+
+  const [metrics, viewMetrics] = await Promise.all([homeMetricsPromise, viewMetricsPromise]);
 
   const kw = await prisma.appKeyword.upsert({
     where: { appId_term: { appId, term: cleanTerm } },
@@ -766,6 +789,27 @@ export async function addAppKeyword(
   }
 
   revalidatePath(`/apps/${appId}`);
+
+  if (viewMetrics) {
+    const viewCompetitorPositions: Record<string, number | null> = {};
+    if (viewMetrics.competitorPositions) {
+      for (const comp of competitors) {
+        viewCompetitorPositions[comp.appleId] = viewMetrics.competitorPositions[comp.appleId] ?? null;
+      }
+    }
+    return {
+      id: kw.id,
+      term: kw.term,
+      popularity: viewMetrics.popularity,
+      difficulty: viewMetrics.difficulty,
+      difficultyLabel: viewMetrics.difficultyLabel,
+      position: viewMetrics.position,
+      delta: null,
+      metricsUpdatedAt: new Date().toISOString(),
+      history: [],
+      competitorPositions: viewCompetitorPositions,
+    };
+  }
 
   const history: RankPointDTO[] = kw.snapshots.map((s) => ({
     position: s.position,
@@ -1127,6 +1171,168 @@ export async function getGlobalRankMatrix(
   return results;
 }
 
+export interface StorefrontAppSummary {
+  appleId: string;
+  country: string;
+  available: boolean;
+  name: string | null;
+  ratingCount: number;
+  avgRating: number;
+  price: string | null;
+}
+
+export interface AppStorefrontKeywordsResult {
+  country: string;
+  appMeta: StorefrontAppSummary;
+  keywords: AppKeywordDTO[];
+}
+
+/**
+ * Look up live rating/availability summaries for all tracked apps in a given storefront
+ * so the app list updates simultaneously when switching the global storefront filter.
+ */
+export async function fetchStorefrontAppSummaries(
+  country: string,
+): Promise<Record<string, StorefrontAppSummary>> {
+  const user = await requireUser();
+  const targetCountry = normalizeStorefront(country);
+
+  const rows = await prisma.trackedApp.findMany({
+    where: { userId: user.id },
+    select: {
+      appleId: true,
+      country: true,
+      name: true,
+      ratingCount: true,
+      avgRating: true,
+      price: true,
+    },
+  });
+
+  const uniqueAppleIds = Array.from(new Set(rows.map((r) => r.appleId)));
+  const summaries = await mapInBatches(uniqueAppleIds, 5, async (appleId) => {
+    const homeRow = rows.find((r) => r.appleId === appleId && r.country === targetCountry);
+    try {
+      const meta = await lookupApp(appleId, targetCountry, 300);
+      if (!meta) {
+        return {
+          appleId,
+          country: targetCountry,
+          available: Boolean(homeRow),
+          name: homeRow?.name ?? null,
+          ratingCount: homeRow?.ratingCount ?? 0,
+          avgRating: homeRow?.avgRating ?? 0,
+          price: homeRow?.price ?? null,
+        } satisfies StorefrontAppSummary;
+      }
+      return {
+        appleId,
+        country: targetCountry,
+        available: true,
+        name: meta.trackName,
+        ratingCount: meta.userRatingCount,
+        avgRating: meta.averageUserRating,
+        price: meta.formattedPrice ?? null,
+      } satisfies StorefrontAppSummary;
+    } catch {
+      return {
+        appleId,
+        country: targetCountry,
+        available: Boolean(homeRow),
+        name: homeRow?.name ?? null,
+        ratingCount: homeRow?.ratingCount ?? 0,
+        avgRating: homeRow?.avgRating ?? 0,
+        price: homeRow?.price ?? null,
+      } satisfies StorefrontAppSummary;
+    }
+  });
+
+  return Object.fromEntries(summaries.map((s) => [s.appleId, s]));
+}
+
+/**
+ * Evaluate all tracked keywords (plus competitors) of an app inside any target storefront.
+ */
+export async function fetchAppStorefrontKeywords(
+  appId: string,
+  country: string,
+  fresh = false,
+): Promise<AppStorefrontKeywordsResult> {
+  const user = await requireUser();
+  const targetCountry = normalizeStorefront(country);
+
+  const app = await prisma.trackedApp.findFirst({
+    where: { id: appId, userId: user.id },
+    include: {
+      competitors: { orderBy: { createdAt: "asc" } },
+      keywords: { orderBy: { createdAt: "asc" } },
+    },
+  });
+  if (!app) throw new Error("App not found.");
+
+  const competitorAppleIds = app.competitors.map((c) => c.appleId);
+
+  const [meta, evaluatedKeywords] = await Promise.all([
+    lookupApp(app.appleId, targetCountry, fresh ? 0 : 300).catch(() => null),
+    mapInBatches(app.keywords, 4, async (kw): Promise<AppKeywordDTO> => {
+      try {
+        const metrics = await computeKeywordMetrics(
+          app.appleId,
+          kw.term,
+          targetCountry,
+          competitorAppleIds,
+          fresh,
+        );
+        const competitorPositions: Record<string, number | null> = {};
+        if (metrics.competitorPositions) {
+          for (const comp of app.competitors) {
+            competitorPositions[comp.appleId] = metrics.competitorPositions[comp.appleId] ?? null;
+          }
+        }
+        return {
+          id: kw.id,
+          term: kw.term,
+          popularity: metrics.popularity,
+          difficulty: metrics.difficulty,
+          difficultyLabel: metrics.difficultyLabel,
+          position: metrics.position,
+          delta: null,
+          metricsUpdatedAt: new Date().toISOString(),
+          history: [],
+          competitorPositions,
+        };
+      } catch {
+        return {
+          id: kw.id,
+          term: kw.term,
+          popularity: null,
+          difficulty: null,
+          difficultyLabel: null,
+          position: null,
+          delta: null,
+          metricsUpdatedAt: null,
+          history: [],
+          competitorPositions: {},
+        };
+      }
+    }),
+  ]);
+
+  return {
+    country: targetCountry,
+    appMeta: {
+      appleId: app.appleId,
+      country: targetCountry,
+      available: meta !== null || targetCountry === app.country,
+      name: meta?.trackName ?? (targetCountry === app.country ? app.name : null),
+      ratingCount: meta?.userRatingCount ?? (targetCountry === app.country ? app.ratingCount : 0),
+      avgRating: meta?.averageUserRating ?? (targetCountry === app.country ? app.avgRating : 0),
+      price: meta?.formattedPrice ?? (targetCountry === app.country ? app.price : null),
+    },
+    keywords: evaluatedKeywords,
+  };
+}
+
 // ── AI Metadata Optimizer ───────────────────────────────────────────────────
 
 export interface OptimizedMetadata {
@@ -1141,7 +1347,8 @@ export interface OptimizedMetadata {
  * using target generic search volumes and strict non-duplication constraints.
  */
 export async function generateOptimizedMetadata(
-  appId: string
+  appId: string,
+  country?: string,
 ): Promise<OptimizedMetadata> {
   const user = await requireUser();
   const app = await prisma.trackedApp.findFirst({
@@ -1150,8 +1357,21 @@ export async function generateOptimizedMetadata(
   });
   if (!app) throw new Error("App not found.");
 
+  const targetCountry = country ? normalizeStorefront(country) : app.country;
+  const keywordScores =
+    targetCountry === app.country
+      ? app.keywords.map((k) => ({ term: k.term, popularity: k.popularity }))
+      : await mapInBatches(app.keywords, 4, async (k) => {
+          try {
+            const metrics = await computeKeywordMetrics(app.appleId, k.term, targetCountry);
+            return { term: k.term, popularity: metrics.popularity };
+          } catch {
+            return { term: k.term, popularity: null };
+          }
+        });
+
   // Pick keywords that have popularity sorted descending
-  const sortedKws = [...app.keywords]
+  const sortedKws = [...keywordScores]
     .filter(k => k.popularity != null)
     .sort((a, b) => (b.popularity ?? 0) - (a.popularity ?? 0));
 
