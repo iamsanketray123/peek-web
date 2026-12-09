@@ -87,6 +87,7 @@ export async function fetchHints(prefix: string, country = "us", fresh = false):
         "User-Agent": "PeekWeb/0.1 (+aso research)",
         "X-Apple-Store-Front": `${storefront},29`,
       },
+      signal: AbortSignal.timeout(8000),
       ...(fresh ? { cache: "no-store" as const } : { next: { revalidate: CACHE_SECONDS } }),
     });
     if (!res.ok) return [];

@@ -516,82 +516,82 @@ async function runSeedKeywordsForApp(appId: string): Promise<void> {
     // Increased to 100 to yield at least 50 strong candidates
     const termsToCheck = Array.from(allCandidatesOrdered).slice(0, 100);
 
-    // ── Step 5: Parallel Metric Compilation & Smart Selection ────────────────────
-    const results: PromiseSettledResult<{ term: string; metrics: Awaited<ReturnType<typeof computeKeywordMetrics>> }>[] = [];
-    
-    // Chunking to avoid rate limits (batch size of 5)
-    for (let i = 0; i < termsToCheck.length; i += 5) {
-      const chunk = termsToCheck.slice(i, i + 5);
+    // ── Step 5: Parallel Metric Compilation & Progressive Persistence ───────────
+    // Chunk in batches of 6 with a short pause to respect Apple's rate limits,
+    // persisting viable diversified keywords progressively so partial progress
+    // survives even if a serverless function is interrupted.
+    const leadCounts: Record<string, number> = {};
+    let savedCount = 0;
+    const MAX_SEED_KEYWORDS = 50;
+
+    for (let i = 0; i < termsToCheck.length && savedCount < MAX_SEED_KEYWORDS; i += 6) {
+      const chunk = termsToCheck.slice(i, i + 6);
       const chunkResults = await Promise.allSettled(
         chunk.map(async (term) => {
           const metrics = await computeKeywordMetrics(app.appleId, term, app.country);
           return { term, metrics };
-        })
+        }),
       );
-      results.push(...chunkResults);
-      
-      // Delay between chunks to prevent Apple from banning the IP temporarily
-      if (i + 5 < termsToCheck.length) {
-        await new Promise(resolve => setTimeout(resolve, 800));
-      }
-    }
 
-    // Collect terms matching ASO search-volume criteria:
-    // popularity >= 20, OR a real ranking term with some volume (pop >= 14 AND ranked in top 150).
-    const viable: { term: string; metrics: Awaited<ReturnType<typeof computeKeywordMetrics>> }[] = [];
-    for (const r of results) {
-      if (r.status === "fulfilled") {
-        const pop = r.value.metrics.popularity ?? 0;
-        const pos = r.value.metrics.position;
-        if (pop >= 20 || (pop >= 14 && pos !== null && pos <= 150)) {
-          viable.push(r.value);
+      const batchViable: { term: string; metrics: Awaited<ReturnType<typeof computeKeywordMetrics>> }[] = [];
+      for (const r of chunkResults) {
+        if (r.status === "fulfilled") {
+          const pop = r.value.metrics.popularity ?? 0;
+          const pos = r.value.metrics.position;
+          if (pop >= 20 || (pop >= 14 && pos !== null && pos <= 150)) {
+            batchViable.push(r.value);
+          }
         }
       }
+
+      // Sort this batch: ranked keywords first, then popularity descending
+      batchViable.sort((a, b) => {
+        const posA = a.metrics.position;
+        const posB = b.metrics.position;
+        if (posA !== null && posB !== null) return posA - posB;
+        if (posA !== null) return -1;
+        if (posB !== null) return 1;
+        return (b.metrics.popularity ?? 0) - (a.metrics.popularity ?? 0);
+      });
+
+      const toPersist: typeof batchViable = [];
+      for (const v of batchViable) {
+        if (savedCount >= MAX_SEED_KEYWORDS) break;
+        const lead = v.term.split(/\s+/)[0];
+        if ((leadCounts[lead] ?? 0) >= 3) continue;
+        leadCounts[lead] = (leadCounts[lead] ?? 0) + 1;
+        toPersist.push(v);
+        savedCount++;
+      }
+
+      if (toPersist.length > 0) {
+        const now = new Date();
+        await Promise.allSettled(
+          toPersist.map(async ({ term, metrics }) => {
+            try {
+              await prisma.appKeyword.create({
+                data: {
+                  appId: app.id,
+                  term,
+                  popularity: metrics.popularity,
+                  difficulty: metrics.difficulty,
+                  difficultyLabel: metrics.difficultyLabel,
+                  metricsUpdatedAt: now,
+                  snapshots: { create: { position: metrics.position } },
+                },
+              });
+            } catch (err) {
+              console.error(`Failed to seed keyword "${term}" for app ${app.id}:`, err);
+            }
+          }),
+        );
+      }
+
+      // Short delay between chunks to avoid Apple IP throttling
+      if (i + 6 < termsToCheck.length && savedCount < MAX_SEED_KEYWORDS) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
     }
-
-    // Sort by: ranked keywords first (ascending position), then by popularity descending
-    viable.sort((a, b) => {
-      const posA = a.metrics.position;
-      const posB = b.metrics.position;
-      if (posA !== null && posB !== null) return posA - posB;
-      if (posA !== null) return -1;
-      if (posB !== null) return 1;
-      return (b.metrics.popularity ?? 0) - (a.metrics.popularity ?? 0);
-    });
-
-    // Diversity cap: at most 3 keywords may share the same leading word, so the
-    // list isn't swamped by near-duplicate "<brand> X" terms (e.g. five "kegel ___").
-    const leadCounts: Record<string, number> = {};
-    const diversified: typeof viable = [];
-    for (const v of viable) {
-      const lead = v.term.split(/\s+/)[0];
-      leadCounts[lead] = (leadCounts[lead] ?? 0) + 1;
-      if (leadCounts[lead] <= 3) diversified.push(v);
-    }
-
-    // Take the top 50 highest-value, diversified keywords.
-    const finalKeywords = diversified.slice(0, 50);
-
-    // ── Step 6: Persist Seeding to Database ─────────────────────────────────────────
-    await Promise.allSettled(
-      finalKeywords.map(async ({ term, metrics }) => {
-        try {
-          await prisma.appKeyword.create({
-            data: {
-              appId: app.id,
-              term,
-              popularity: metrics.popularity,
-              difficulty: metrics.difficulty,
-              difficultyLabel: metrics.difficultyLabel,
-              metricsUpdatedAt: new Date(),
-              snapshots: { create: { position: metrics.position } },
-            },
-          });
-        } catch (err) {
-          console.error(`Failed to seed keyword "${term}" for app ${app.id}:`, err);
-        }
-      })
-    );
 
     // Revalidate and update status
     await prisma.trackedApp.update({
@@ -1015,30 +1015,61 @@ export async function refreshAppRanks(appId: string): Promise<void> {
       await withTimeout(
         (async () => {
           const competitors = await prisma.competitorApp.findMany({
-            where: { trackedAppId: appId }
+            where: { trackedAppId: appId },
           });
-          const competitorAppleIds = competitors.map(c => c.appleId);
+          const competitorAppleIds = competitors.map((c) => c.appleId);
 
-          for (const kw of app.keywords) {
-            const metrics = await computeKeywordMetrics(app.appleId, kw.term, app.country, competitorAppleIds);
-            
-            await prisma.rankSnapshot.create({
-              data: { appKeywordId: kw.id, position: metrics.position }
-            });
+          const batchResults = await mapInBatches(app.keywords, 5, async (kw) => {
+            try {
+              const metrics = await computeKeywordMetrics(
+                app.appleId,
+                kw.term,
+                app.country,
+                competitorAppleIds,
+              );
+              return { kw, metrics };
+            } catch (err) {
+              console.error(`Failed to refresh keyword "${kw.term}" for app ${appId}:`, err);
+              return null;
+            }
+          });
+
+          const rankRows: { appKeywordId: string; position: number | null }[] = [];
+          const compRankRows: { competitorId: string; appKeywordId: string; position: number | null }[] = [];
+          const refreshedKeywordIds: string[] = [];
+
+          for (const item of batchResults) {
+            if (!item) continue;
+            const { kw, metrics } = item;
+            refreshedKeywordIds.push(kw.id);
+            rankRows.push({ appKeywordId: kw.id, position: metrics.position });
 
             if (metrics.competitorPositions) {
               for (const comp of competitors) {
-                const compPos = metrics.competitorPositions[comp.appleId] ?? null;
-                await prisma.competitorRankSnapshot.create({
-                  data: {
-                    competitorId: comp.id,
-                    appKeywordId: kw.id,
-                    position: compPos
-                  }
+                compRankRows.push({
+                  competitorId: comp.id,
+                  appKeywordId: kw.id,
+                  position: metrics.competitorPositions[comp.appleId] ?? null,
                 });
               }
             }
           }
+
+          const now = new Date();
+          await Promise.all([
+            rankRows.length > 0
+              ? prisma.rankSnapshot.createMany({ data: rankRows })
+              : Promise.resolve(),
+            compRankRows.length > 0
+              ? prisma.competitorRankSnapshot.createMany({ data: compRankRows })
+              : Promise.resolve(),
+            refreshedKeywordIds.length > 0
+              ? prisma.appKeyword.updateMany({
+                  where: { id: { in: refreshedKeywordIds } },
+                  data: { metricsUpdatedAt: now },
+                })
+              : Promise.resolve(),
+          ]);
 
           // 1. Refresh app metadata (ratings, rating count, icon URL, genres, developer, name) for accuracy!
           try {

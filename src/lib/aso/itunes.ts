@@ -88,6 +88,7 @@ async function fetchJson(url: string, revalidate: number = CACHE_SECONDS): Promi
   try {
     res = await fetch(url, {
       headers: { "User-Agent": "PeekWeb/0.1 (+aso research)" },
+      signal: AbortSignal.timeout(8000),
       ...(revalidate <= 0 ? { cache: "no-store" as const } : { next: { revalidate } }),
     });
   } catch (e) {
