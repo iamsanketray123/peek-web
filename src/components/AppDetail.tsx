@@ -615,7 +615,7 @@ export default function AppDetail({
             }`} />
           </div>
           <p className="mt-3.5 text-[9px] text-faint uppercase font-bold tracking-widest animate-pulse">
-            Processing in background (times out after 2m) — feel free to explore other apps meanwhile
+            Processing in background (times out after 5m) — feel free to explore other apps meanwhile
           </p>
         </div>
       ) : (
@@ -625,7 +625,7 @@ export default function AppDetail({
               <div>
                 <p className="font-semibold text-red-300">Analysis timed out or failed</p>
                 <p className="text-[11px] text-red-200/80">
-                  Background keyword analysis did not finish within 2 minutes. Retry to scan again.
+                  Background keyword analysis did not finish within 5 minutes. Retry to scan again.
                 </p>
               </div>
               <button

@@ -59,7 +59,7 @@ export interface AppKeywordDTO {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-const SEED_TIMEOUT_MS = 2 * 60 * 1000; // 2 minutes
+const SEED_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 
 function isSeedTimedOut(seedStatus: string, updatedAt: Date): boolean {
   return (
