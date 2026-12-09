@@ -310,7 +310,7 @@ export default function AppsLayoutClient({
                       <span>•</span>
                       {app.seedStatus === "error" ? (
                         <span className="text-[10px] font-medium text-red-400">
-                          Error seeding
+                          Analysis failed · Retry
                         </span>
                       ) : app.seedStatus === "pending" || app.seedStatus === "seeding" ? (
                         <span className="flex items-center gap-1 text-[10px] font-medium text-lime animate-pulse">
@@ -330,8 +330,12 @@ export default function AppsLayoutClient({
                     <button
                       onClick={(e) => handleRefreshApp(e, app.id)}
                       disabled={refreshingId === app.id || app.seedStatus === "seeding" || app.seedStatus === "pending"}
-                      className="rounded-md p-1.5 text-faint opacity-0 transition group-hover:opacity-100 hover:bg-surface-3 hover:text-lime disabled:opacity-45 cursor-pointer"
-                      title="Refresh keywords & ranks"
+                      className={`rounded-md p-1.5 transition hover:bg-surface-3 hover:text-lime disabled:opacity-45 cursor-pointer ${
+                        app.seedStatus === "error"
+                          ? "text-red-400 opacity-100"
+                          : "text-faint opacity-0 group-hover:opacity-100"
+                      }`}
+                      title={app.seedStatus === "error" ? "Retry analysis" : "Refresh keywords & ranks"}
                     >
                       {refreshingId === app.id || app.seedStatus === "seeding" || app.seedStatus === "pending" ? (
                         <Loader2 size={13} className="animate-spin text-lime" />

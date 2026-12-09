@@ -59,6 +59,32 @@ export interface AppKeywordDTO {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
+const SEED_TIMEOUT_MS = 2 * 60 * 1000; // 2 minutes
+
+function isSeedTimedOut(seedStatus: string, updatedAt: Date): boolean {
+  return (
+    (seedStatus === "pending" || seedStatus === "seeding") &&
+    Date.now() - updatedAt.getTime() >= SEED_TIMEOUT_MS
+  );
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Process items in fixed-size concurrent batches so Apple's API isn't flooded. */
 async function mapInBatches<T, R>(
   items: T[],
@@ -154,30 +180,47 @@ function appToDTO(a: {
  */
 async function seedKeywordsForApp(appId: string): Promise<void> {
   try {
-    // 1. Update status to seeding
-    await prisma.trackedApp.update({
-      where: { id: appId },
-      data: { seedStatus: "seeding" },
-    });
-
-    const app = await prisma.trackedApp.findUnique({
-      where: { id: appId },
-      include: { keywords: true },
-    });
-    if (!app) {
+    await withTimeout(runSeedKeywordsForApp(appId), SEED_TIMEOUT_MS, "App analysis");
+  } catch (err) {
+    console.error(`Failed to seed keywords for app ${appId}:`, err);
+    try {
       await prisma.trackedApp.update({
         where: { id: appId },
         data: { seedStatus: "error" },
       });
-      return;
+      revalidatePath("/apps");
+      revalidatePath(`/apps/${appId}`);
+    } catch (e) {
+      console.error(`Failed to mark app ${appId} as error:`, e);
     }
-    if (app.keywords.length > 0) {
-      await prisma.trackedApp.update({
-        where: { id: appId },
-        data: { seedStatus: "completed" },
-      });
-      return;
-    }
+  }
+}
+
+async function runSeedKeywordsForApp(appId: string): Promise<void> {
+  // 1. Update status to seeding
+  await prisma.trackedApp.update({
+    where: { id: appId },
+    data: { seedStatus: "seeding" },
+  });
+
+  const app = await prisma.trackedApp.findUnique({
+    where: { id: appId },
+    include: { keywords: true },
+  });
+  if (!app) {
+    await prisma.trackedApp.update({
+      where: { id: appId },
+      data: { seedStatus: "error" },
+    });
+    return;
+  }
+  if (app.keywords.length > 0) {
+    await prisma.trackedApp.update({
+      where: { id: appId },
+      data: { seedStatus: "completed" },
+    });
+    return;
+  }
 
     // ── Fetch App Store details dynamically to extract description & additional categories ──
     const appDetails = await lookupApp(app.appleId, app.country);
@@ -557,19 +600,6 @@ async function seedKeywordsForApp(appId: string): Promise<void> {
     });
     revalidatePath("/apps");
     revalidatePath(`/apps/${appId}`);
-  } catch (err) {
-    console.error(`Failed to seed keywords for app ${appId}:`, err);
-    try {
-      await prisma.trackedApp.update({
-        where: { id: appId },
-        data: { seedStatus: "error" },
-      });
-      revalidatePath("/apps");
-      revalidatePath(`/apps/${appId}`);
-    } catch (e) {
-      console.error(`Failed to mark app ${appId} as error:`, e);
-    }
-  }
 }
 
 // ── App CRUD ──────────────────────────────────────────────────────────────
@@ -658,6 +688,29 @@ export async function listTrackedApps(): Promise<TrackedAppDTO[]> {
       keywords: { select: { metricsUpdatedAt: true } },
     },
   });
+
+  const staleIds = rows
+    .filter((r) => isSeedTimedOut(r.seedStatus, r.updatedAt))
+    .map((r) => r.id);
+
+  if (staleIds.length > 0) {
+    const cutoff = new Date(Date.now() - SEED_TIMEOUT_MS);
+    await prisma.trackedApp.updateMany({
+      where: {
+        id: { in: staleIds },
+        seedStatus: { in: ["pending", "seeding"] },
+        updatedAt: { lte: cutoff },
+      },
+      data: { seedStatus: "error" },
+    });
+    const staleSet = new Set(staleIds);
+    for (const r of rows) {
+      if (staleSet.has(r.id)) {
+        r.seedStatus = "error";
+      }
+    }
+  }
+
   return rows.map(appToDTO);
 }
 
@@ -687,6 +740,21 @@ export async function getTrackedApp(
     },
   });
   if (!app) return null;
+
+  if (isSeedTimedOut(app.seedStatus, app.updatedAt)) {
+    const cutoff = new Date(Date.now() - SEED_TIMEOUT_MS);
+    const res = await prisma.trackedApp.updateMany({
+      where: {
+        id: app.id,
+        seedStatus: { in: ["pending", "seeding"] },
+        updatedAt: { lte: cutoff },
+      },
+      data: { seedStatus: "error" },
+    });
+    if (res.count > 0) {
+      app.seedStatus = "error";
+    }
+  }
 
   const keywords: AppKeywordDTO[] = app.keywords.map((k) => {
     const history: RankPointDTO[] = k.snapshots.map((s) => ({
@@ -944,66 +1012,72 @@ export async function refreshAppRanks(appId: string): Promise<void> {
         return;
       }
 
-      const competitors = await prisma.competitorApp.findMany({
-        where: { trackedAppId: appId }
-      });
-      const competitorAppleIds = competitors.map(c => c.appleId);
+      await withTimeout(
+        (async () => {
+          const competitors = await prisma.competitorApp.findMany({
+            where: { trackedAppId: appId }
+          });
+          const competitorAppleIds = competitors.map(c => c.appleId);
 
-      for (const kw of app.keywords) {
-        const metrics = await computeKeywordMetrics(app.appleId, kw.term, app.country, competitorAppleIds);
-        
-        await prisma.rankSnapshot.create({
-          data: { appKeywordId: kw.id, position: metrics.position }
-        });
+          for (const kw of app.keywords) {
+            const metrics = await computeKeywordMetrics(app.appleId, kw.term, app.country, competitorAppleIds);
+            
+            await prisma.rankSnapshot.create({
+              data: { appKeywordId: kw.id, position: metrics.position }
+            });
 
-        if (metrics.competitorPositions) {
-          for (const comp of competitors) {
-            const compPos = metrics.competitorPositions[comp.appleId] ?? null;
-            await prisma.competitorRankSnapshot.create({
-              data: {
-                competitorId: comp.id,
-                appKeywordId: kw.id,
-                position: compPos
+            if (metrics.competitorPositions) {
+              for (const comp of competitors) {
+                const compPos = metrics.competitorPositions[comp.appleId] ?? null;
+                await prisma.competitorRankSnapshot.create({
+                  data: {
+                    competitorId: comp.id,
+                    appKeywordId: kw.id,
+                    position: compPos
+                  }
+                });
               }
+            }
+          }
+
+          // 1. Refresh app metadata (ratings, rating count, icon URL, genres, developer, name) for accuracy!
+          try {
+            const freshMeta = await lookupApp(app.appleId, app.country);
+            if (freshMeta) {
+              await prisma.trackedApp.update({
+                where: { id: appId },
+                data: {
+                  name: freshMeta.trackName,
+                  developer: freshMeta.sellerName,
+                  iconUrl: freshMeta.artworkUrl100 || freshMeta.artworkUrl512,
+                  avgRating: freshMeta.averageUserRating,
+                  ratingCount: freshMeta.userRatingCount,
+                  primaryGenre: freshMeta.primaryGenreName,
+                  seedStatus: "completed",
+                }
+              });
+            } else {
+              await prisma.trackedApp.update({
+                where: { id: appId },
+                data: { seedStatus: "completed" },
+              });
+            }
+          } catch (metaErr) {
+            console.error("Failed to refresh app metadata in background:", metaErr);
+            await prisma.trackedApp.update({
+              where: { id: appId },
+              data: { seedStatus: "completed" },
             });
           }
-        }
-      }
-
-      // 1. Refresh app metadata (ratings, rating count, icon URL, genres, developer, name) for accuracy!
-      try {
-        const freshMeta = await lookupApp(app.appleId, app.country);
-        if (freshMeta) {
-          await prisma.trackedApp.update({
-            where: { id: appId },
-            data: {
-              name: freshMeta.trackName,
-              developer: freshMeta.sellerName,
-              iconUrl: freshMeta.artworkUrl100 || freshMeta.artworkUrl512,
-              avgRating: freshMeta.averageUserRating,
-              ratingCount: freshMeta.userRatingCount,
-              primaryGenre: freshMeta.primaryGenreName,
-              seedStatus: "completed",
-            }
-          });
-        } else {
-          await prisma.trackedApp.update({
-            where: { id: appId },
-            data: { seedStatus: "completed" },
-          });
-        }
-      } catch (metaErr) {
-        console.error("Failed to refresh app metadata in background:", metaErr);
-        await prisma.trackedApp.update({
-          where: { id: appId },
-          data: { seedStatus: "completed" },
-        });
-      }
+        })(),
+        SEED_TIMEOUT_MS,
+        "Rank refresh",
+      );
     } catch (err) {
       console.error("Background refresh failed:", err);
       await prisma.trackedApp.update({
         where: { id: appId },
-        data: { seedStatus: "completed" },
+        data: { seedStatus: "error" },
       });
     } finally {
       revalidatePath("/apps");

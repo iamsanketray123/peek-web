@@ -615,11 +615,31 @@ export default function AppDetail({
             }`} />
           </div>
           <p className="mt-3.5 text-[9px] text-faint uppercase font-bold tracking-widest animate-pulse">
-            Processing in background — feel free to explore other apps meanwhile
+            Processing in background (times out after 2m) — feel free to explore other apps meanwhile
           </p>
         </div>
       ) : (
         <>
+          {currentApp.seedStatus === "error" && (
+            <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-200 animate-fade-in">
+              <div>
+                <p className="font-semibold text-red-300">Analysis timed out or failed</p>
+                <p className="text-[11px] text-red-200/80">
+                  Background keyword analysis did not finish within 2 minutes. Retry to scan again.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleRefresh}
+                disabled={refreshing}
+                className="flex items-center gap-1.5 rounded-xl bg-lime px-3.5 py-2 text-xs font-semibold text-ink transition hover:bg-lime-dim disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw size={13} className={refreshing ? "animate-spin" : ""} />
+                {refreshing ? "Retrying..." : "Retry Analysis"}
+              </button>
+            </div>
+          )}
+
           {/* Competitor section */}
           <div className="mb-6 rounded-2xl border border-line bg-surface/20 p-4 backdrop-blur-sm shadow-[0_4px_30px_rgba(0,0,0,0.2)] animate-fade-in">
             <div className="flex flex-wrap items-center justify-between gap-4">
