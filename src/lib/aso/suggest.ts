@@ -43,6 +43,8 @@ const STOREFRONTS: Record<string, string> = {
   nz: "143461",
   ie: "143449",
   mx: "143468",
+  pl: "143478",
+  tr: "143480",
 };
 
 // Match the 30-min iTunes cache window so repeated keyword lookups are cheap.

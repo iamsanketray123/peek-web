@@ -31,3 +31,33 @@ test("Portugal autocomplete uses its own storefront instead of the US fallback",
     globalThis.fetch = originalFetch;
   }
 });
+
+test("Poland autocomplete uses its own storefront instead of the US fallback", async () => {
+  const originalFetch = globalThis.fetch;
+  let storefront;
+  globalThis.fetch = async (_url, options) => {
+    storefront = options.headers["X-Apple-Store-Front"];
+    return new Response("<plist><key>term</key><string>ćwiczenia</string></plist>");
+  };
+  try {
+    assert.deepEqual(await fetchHints("ćwiczenia", "pl"), ["ćwiczenia"]);
+    assert.equal(storefront, "143478,29");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Turkey autocomplete uses its own storefront instead of the US fallback", async () => {
+  const originalFetch = globalThis.fetch;
+  let storefront;
+  globalThis.fetch = async (_url, options) => {
+    storefront = options.headers["X-Apple-Store-Front"];
+    return new Response("<plist><key>term</key><string>egzersiz</string></plist>");
+  };
+  try {
+    assert.deepEqual(await fetchHints("egzersiz", "tr"), ["egzersiz"]);
+    assert.equal(storefront, "143480,29");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

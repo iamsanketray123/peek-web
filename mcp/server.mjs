@@ -10,7 +10,8 @@ export function createServer(service = new PeekService()) {
   const app = z.string().trim().min(1).max(300).describe("medo, dosey, tether, numeric App Store ID, or App Store URL");
   const country = z.enum([
     "us", "gb", "ca", "au", "de", "fr", "jp", "kr", "cn", "br",
-    "in", "it", "es", "pt", "nl", "se", "ch", "nz", "ie", "mx"
+    "in", "it", "es", "pt", "nl", "se", "ch", "nz", "ie", "mx",
+    "pl", "tr"
   ]).default("us");
   const term = z.string().trim().min(1).max(100);
   const keywords = z.array(term).min(1).max(12);

@@ -21,6 +21,12 @@ test("real stdio process negotiates MCP, lists tools and validates calls", async
     const nz = await client.callTool({ name: "get_history", arguments: { app: "medo", country: "nz", limit: 1 } });
     assert.notEqual(nz.isError, true);
     assert.equal(nz.structuredContent.country, "nz");
+    const pl = await client.callTool({ name: "get_history", arguments: { app: "medo", country: "pl", limit: 1 } });
+    assert.notEqual(pl.isError, true);
+    assert.equal(pl.structuredContent.country, "pl");
+    const tr = await client.callTool({ name: "get_history", arguments: { app: "medo", country: "tr", limit: 1 } });
+    assert.notEqual(tr.isError, true);
+    assert.equal(tr.structuredContent.country, "tr");
   } finally { await client.close(); }
 });
 

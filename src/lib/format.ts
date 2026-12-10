@@ -32,4 +32,6 @@ export const COUNTRIES: { code: string; name: string; flag: string }[] = [
   { code: "nz", name: "New Zealand", flag: "🇳🇿" },
   { code: "ie", name: "Ireland", flag: "🇮🇪" },
   { code: "mx", name: "Mexico", flag: "🇲🇽" },
+  { code: "pl", name: "Poland", flag: "🇵🇱" },
+  { code: "tr", name: "Turkey", flag: "🇹🇷" },
 ];
